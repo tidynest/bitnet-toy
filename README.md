@@ -32,8 +32,10 @@ inference, binary export. No third-party ML dependencies.
 - **0** warnings on `cargo build --release` (or `--features cuda`).
 - `cargo audit` clean for the default build (stdlib-only); the optional
   `cuda` feature pulls `cudarc` and its small dynamic-loading deps.
-- Trains end-to-end on the full TinyShakespeare corpus in ~8-15
-  minutes on CPU (v0.13 ~5M-param config).
+- Trains end-to-end on the full TinyShakespeare corpus in about half
+  an hour on an uncapped CPU (v0.13 ~5M-param config, 10,000 steps at
+  ~180 ms/step). The older ~8-15 minute figure belonged to the smaller
+  v0.9 config.
 - Current best model: **2.277 bits/char** at 2000 validation windows
   (2.263 on the original 100-window basis) on the 5.36M-char complete
   works (`models/full-char-seq256-b8.best.f32.bin`; ~8.5M params,
@@ -108,7 +110,7 @@ The model is a small transformer (RMSNorm + multi-head scaled-dot-product
 attention with RoPE + causal mask + SwiGLU FFN, two blocks for the demo,
 six for Shakespeare) on a character-level vocabulary. Generation supports
 greedy, temperature, top-k, and top-p (nucleus) sampling. Trained weights
-are exported in three on-disk formats; the smallest is **6x smaller** than
+are exported in four on-disk formats; the smallest is **8.75x smaller** than
 f32 baseline.
 
 ## CLI
@@ -181,8 +183,8 @@ bitnet-toy/
 | `src/bpe.rs`           | byte-level BPE tokeniser: train, encode, decode, `.bpe` artefact save/load |
 | `src/optim.rs`         | AdamW, gradient clipping, cosine LR with warmup, resume continuation |
 | `src/inference.rs`     | greedy / temperature / top-k / top-p autoregressive generation |
-| `src/inference_kv.rs`  | KV-cached generator (~50-100x faster per-token vs full-forward path) |
-| `src/export.rs`        | three binary formats with header + round-trip importer + AdamW state payload |
+| `src/inference_kv.rs`  | KV-cached generator (per-token cost no longer grows with the prefix; ~50-100x by the arithmetic, not timed) |
+| `src/export.rs`        | four binary formats with header + round-trip importer + AdamW state payload |
 | `src/plot.rs`          | training-log parser and hand-written SVG loss curve for the `plot` subcommand |
 | `src/device.rs`        | per-op traits (`MatMul`, `Add`, `Mul`, `MulScalar`, `Transpose2D`, `Softmax`, `CausalMask`, `Rope`, `Silu`, `RmsNorm`); generic helpers `attention_head_inference<T>`, `ffn_inference<T>`, `block_inference<T>` |
 | `src/cuda.rs`          | CUDA back-end (gated `--features cuda`): NVRTC kernels, cuBLAS sgemm + int8 `cublasGemmEx` tensor-core GEMM, `CudaTensor`, `CudaModel` forward + GPU ternary training |
@@ -213,18 +215,19 @@ steps re-establishing the master values from `γ · W_q`.
 
 ## Export formats
 
-| Format | Per-weight cost | Compression vs f32 (M9 demo model) |
+| Format | Per-weight cost | Compression vs f32 (the tiny demo model) |
 |---|---|---|
-| Float32 (with masters)             | 4 bytes      | 1.00x   (use for resume) |
-| Ternary i8                         | 1 byte       | 2.92x |
-| TernaryPacked (base-3, 5 per byte) | ~1.6 bits    | 6.02x   (use for distribution) |
+| Float32 (with masters)             | 4 bytes      | 1.00x   (lossless) |
+| MastersBf16 (bf16 masters)         | 2 bytes      | not written by the demo (use for resume since #23) |
+| Ternary i8                         | 1 byte       | 3.32x |
+| TernaryPacked (base-3, 5 per byte) | ~1.6 bits    | 8.75x   (use for distribution) |
 
 The embedding table (`token_embed`) stays f32 in all formats; with tied
 embeddings it doubles as the (transposed) LM-head weight. Block weights are
 quantised in the two ternary formats. The packed format uses base-3 encoding
 (`3^5 = 243 < 256`) to fit five ternary values per byte.
 
-The importer in `export::import` reads any of the three formats, returning a
+The importer in `export::import` reads any of the four formats, returning a
 `Model` plus the `Format` it was stored as. The header is treated as untrusted
 input: a zero dimension is rejected, tensor sizes are computed with checked
 arithmetic, and no reader preallocates more than 16M elements from a
@@ -253,7 +256,7 @@ This is a learning project, not a production library:
   that actually wins: AVX-512 foundation (16 f32 per inner-loop step) on
   Sapphire Rapids and later, falling back to AVX2 (8 f32) and then to a
   scalar AXPY. All three are bit-identical per output cell because none
-  use FMA. Multi-threaded across output rows via `std::thread::scope`.
+  use FMA. Multi-threaded across output rows on a long-lived worker pool.
   On Zen 4 (CPUID family `0x19`) AVX-512 is double-pumped and
   memory-bandwidth bound, so it runs ~9% slower than AVX2; the dispatcher
   detects Zen 4 and auto-selects AVX2 there. Overrides:
@@ -262,7 +265,8 @@ This is a learning project, not a production library:
 - Optional CUDA back-end (`--features cuda`) via `cudarc 0.19`. Phase
   1: cuBLAS sgemm matmul + 9 hand-rolled NVRTC kernels for the rest
   of the op set (add, mul, mul_scalar, transpose_2d, causal_mask,
-  softmax, rope, silu, rmsnorm). Phase 2: per-op trait architecture
+  softmax, rope, silu, rmsnorm). `src/cuda.rs` holds 31 kernels today,
+  with the backward passes, quantisers and optimiser added since. Phase 2: per-op trait architecture
   (`src/device.rs`) so a single generic helper compiles + runs on
   both `Tensor` and `CudaTensor`. Phase 3: `CudaModel` end-to-end
   forward (embed -> blocks -> rmsnorm -> lm_head matmul, all
@@ -274,8 +278,9 @@ This is a learning project, not a production library:
   the end-to-end CPU-vs-GPU benchmark. GPU training landed in Phase 4
   (f32) and then Phase 5.a / 5.b (real ternary BitNet via int8 tensor
   cores, `cuda-shakespeare`); see the Status section.
-- KV cache for inference (`src/inference_kv.rs`) gives roughly 50-100x
-  faster per-token generation. Sliding-window since v0.16.1 (cache
+- KV cache for inference (`src/inference_kv.rs`) stops per-token cost
+  growing with the prefix. By the arithmetic that is roughly 50-100x for
+  a 200-token sample; the full-forward path was never timed against it. Sliding-window since v0.16.1 (cache
   capped at `max_seq_len` rows; RoPE reapplied at logical position so
   output stays coherent for arbitrarily long generations). The older
   `inference::generate_with_mode` recomputes the full forward each
