@@ -65,7 +65,7 @@ How the modules compose, top-down.
                                       |
                                    cuda.rs                       export.rs
                        (CudaContext + cuBLAS handle +     (binary I/O,
-                        NVRTC kernels for every op       three formats,
+                        NVRTC kernels for every op       four formats,
                         in device.rs; CudaTensor;        round-trip
                         CudaModel + end-to-end forward;  importer; OPTM
                         cuda-demo + cuda-forward-bench)  payload for
