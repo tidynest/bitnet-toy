@@ -98,7 +98,7 @@ generations (Temperature, top-k, top-p) from the prompts `ROMEO:`, `To be `,
 `King `. Saves two artefacts:
 
 - `models/shakespeare.f32.bin`               full-precision masters + optim state. Use for clean resume.
-- `models/shakespeare.ternary_packed.bin`    base-3 packed deployment artefact (~6x smaller).
+- `models/shakespeare.ternary_packed.bin`    base-3 packed deployment artefact, far smaller since it drops the masters and the optimiser state.
 
 ## What this is
 
