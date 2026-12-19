@@ -91,6 +91,13 @@ cargo run --release -- shakespeare models/shakespeare.f32.bin
 # end-to-end forward microbench:
 PATH=/opt/cuda/bin:$PATH CUDA_PATH=/opt/cuda \
     cargo run --release --features cuda -- cuda-forward-bench
+
+# A toolkit newer than cudarc knows stops the build with "Unsupported cuda
+# toolkit version". cudarc 0.19.10 knows up to 13.4, and Arch ships 13.5.
+# Name the newest version it knows and the build goes through. The libraries
+# are loaded at run time, and all 210+ tests pass this way on 13.5:
+CUDARC_CUDA_VERSION=13040 PATH=/opt/cuda/bin:$PATH CUDA_PATH=/opt/cuda \
+    cargo test --features cuda
 ```
 
 After Shakespeare training, prints loss curve, then greedy + three sampled-mode
